@@ -213,6 +213,19 @@ def export_accounts(
         email = record.get("email", "")
         org_uuid = record.get("organizationUuid", "") or ""
 
+        if switcher._own_login_dir(num, email):
+            # Its only login is its session profile's; an exported copy
+            # would be a second store of that token family.
+            message = (
+                f"Account-{num} ({email}) has its own login in its session "
+                "profile, which cannot be exported; log it in on the other "
+                "machine instead"
+            )
+            if explicit_account:
+                raise TransferError(message)
+            _eprint(f"Skipping {message}.")
+            continue
+
         is_active = (
             current_identity is not None
             and current_identity[0] == email

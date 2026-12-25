@@ -18,6 +18,7 @@ from claude_swap import macos_keychain
 
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ClaudeCodeLockTimeout,
     ConfigError,
     CredentialReadError,
     LockError,
@@ -191,6 +192,10 @@ ERROR_NOTES = {
     ),
     "consume-busy": (
         "another cswap surface holds the slot — retries next pass"
+    ),
+    "session-shell": (
+        "cswap is running inside a session profile — refresh from a normal "
+        "shell"
     ),
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
@@ -1845,6 +1850,7 @@ class ClaudeAccountSwitcher:
             if self._account_is_switchable(str(num))
             and not self._disabled_from_data(data, str(num))
             and not self._in_use_by_session(data, str(num))
+            and not self._own_login_from_data(data, str(num))
         ]
 
     @staticmethod
@@ -2075,6 +2081,15 @@ class ClaudeAccountSwitcher:
             # network trouble forever.
             return oauth.RefreshOutcome(None, "store-unmirrored")
 
+        if self._in_session_shell():
+            # Inside a session profile nothing may write a slot's stored
+            # credential (`_in_session_shell`); deterministic, so surfaced.
+            self._logger.info(
+                "Running inside a session profile; not consuming account "
+                "%s's refresh token.", account_num,
+            )
+            return oauth.RefreshOutcome(None, "session-shell")
+
         # Consume serialization: one in-flight consume per slot, held across
         # re-read → POST → CAS. The slot FileLock cannot cover the POST
         # (network never runs under a lock others contend on), which left a
@@ -2097,9 +2112,30 @@ class ClaudeAccountSwitcher:
             # blame the network for local serialization working as designed.
             return oauth.RefreshOutcome(None, "consume-busy")
         try:
-            return self._consume_backup_grant_locked(
-                account_num, email, snapshot
-            )
+            profile = self._own_login_dir(account_num, email)
+            if profile is None:
+                return self._consume_backup_grant_locked(
+                    account_num, email, snapshot
+                )
+            # An own-login slot refreshes like another Claude Code process
+            # in its profile: under the profile's credential locks, held
+            # across the re-read, POST and persist exactly as Claude Code
+            # holds them across its own. The locked re-read then sees any
+            # rotation Claude Code made, and the gate takes that token
+            # instead of POSTing a superseded one.
+            from claude_swap.session import profile_credentials_lock
+
+            try:
+                with profile_credentials_lock(profile):
+                    return self._consume_backup_grant_locked(
+                        account_num, email, snapshot
+                    )
+            except ClaudeCodeLockTimeout:
+                self._logger.info(
+                    "Account %s's session profile is refreshing its own "
+                    "token; deferring to the next pass.", account_num,
+                )
+                return oauth.RefreshOutcome(None, "consume-busy")
         finally:
             consume_lock.release()
 
@@ -2691,6 +2727,33 @@ class ClaudeAccountSwitcher:
 
         return session_dir_for(self.backup_dir, account_num, email)
 
+    def _own_login_dir(self, account_num: str, email: str) -> Path | None:
+        """The slot's own-login session profile, or ``None`` (see
+        ``CredentialStore._own_login_dir``)."""
+        return self._store._own_login_dir(str(account_num), email)
+
+    def _refuse_own_login_slot(self, account_num: str, email: str) -> None:
+        """Refuse storing a captured credential into an own-login slot.
+
+        The slot's store is its profile's (``_own_login_dir``), so the write
+        would put the captured login, e.g. the default login's, in the
+        profile too: one refresh token in two stores.
+        """
+        if self._own_login_dir(account_num, email):
+            raise ValidationError(
+                f"Account-{account_num} ({email}) has its own login in its "
+                "session profile, which is the slot's only login. Log the "
+                f"profile in again with `cswap run {account_num} --own-login` "
+                "instead."
+            )
+
+    def _own_login_from_data(self, data: dict, account_num: str) -> bool:
+        """``_own_login_dir`` for a slot in already-loaded sequence data:
+        such a slot is never a switch target (``_perform_switch``)."""
+        record = data.get("accounts", {}).get(str(account_num)) or {}
+        email = record.get("email", "")
+        return bool(email) and self._own_login_dir(str(account_num), email) is not None
+
     def _token_status_lines(
         self, account_info: tuple[int, str, str, str, bool, str, str]
     ) -> list[str]:
@@ -2893,6 +2956,8 @@ class ClaudeAccountSwitcher:
         """
         from claude_swap.session import profile_is_quiescent
 
+        if self._in_session_shell():
+            return False
         session_dir = self._session_dir(account_num, email)
         with FileLock(self.lock_file):
             if not profile_is_quiescent(session_dir):
@@ -3609,6 +3674,7 @@ class ClaudeAccountSwitcher:
             # on a race.
             self._reject_identity_drift_since_verify(identity)
 
+            self._refuse_own_login_slot(account_num, current_email)
             self._write_account_credentials(account_num, current_email, current_creds)
             self._write_account_config(account_num, current_email, current_config)
             self._usage_store.clear_dead_token(
@@ -3753,6 +3819,7 @@ class ClaudeAccountSwitcher:
             self._write_json(self.sequence_file, data)
 
         # Store backups
+        self._refuse_own_login_slot(account_num, current_email)
         self._write_account_credentials(account_num, current_email, current_creds)
         self._write_account_config(account_num, current_email, current_config)
         self._usage_store.clear_dead_token(
@@ -3878,6 +3945,7 @@ class ClaudeAccountSwitcher:
                 raise ConfigError(
                     f"Existing account metadata for {email} is inconsistent"
                 )
+            self._refuse_own_login_slot(account_num, email)
             self._write_account_credentials(account_num, email, credentials)
             self._write_account_config(account_num, email, config)
             # A refreshed credential invalidates any dead-token quarantine on this
@@ -3962,6 +4030,7 @@ class ClaudeAccountSwitcher:
             del data["accounts"][migrate_from]
             self._write_json(self.sequence_file, data)
 
+        self._refuse_own_login_slot(account_num, email)
         self._write_account_credentials(account_num, email, credentials)
         self._write_account_config(account_num, email, config)
         # Reusing/overwriting a slot with a fresh credential lifts any dead-token
@@ -4114,7 +4183,9 @@ class ClaudeAccountSwitcher:
             alias = account.get("alias", "") or ""
             is_active = str(num) == active_num
 
-            if is_active:
+            # An own-login slot's credential is its profile's, active or not:
+            # the default store is never read or adopted for it.
+            if is_active and self._own_login_dir(str(num), email) is None:
                 active = self._read_active_credentials()
                 creds = active.value or ""
                 self._record_active_verdict(active)
@@ -4726,7 +4797,13 @@ class ClaudeAccountSwitcher:
         Best-effort: any failure (lock contention, read error, identity
         moved, oracle unreachable) just leaves the backup stale — the
         recovery branch consumes nothing it cannot attribute. Never raises.
+
+        Never from inside a session profile, whose "live" store is the
+        profile, nor for an own-login slot, whose stored credential IS the
+        profile's: either would put one refresh token in two stores.
         """
+        if self._in_session_shell() or self._own_login_dir(account_num, email):
+            return
         try:
             creds_oauth = oauth.extract_oauth_data(creds)
             if not (
@@ -4854,9 +4931,9 @@ class ClaudeAccountSwitcher:
                 self._active_keychain_unavailable or self._active_read_unreadable
             ):
                 return USAGE_KEYCHAIN_UNAVAILABLE
-            if not is_active and self._read_account_credentials_ex(
-                str(num), email
-            )[1]:
+            if (
+                not is_active or self._own_login_dir(str(num), email)
+            ) and self._read_account_credentials_ex(str(num), email)[1]:
                 # THIS slot's own read, not the process flag — which one
                 # slot's clean read erased for every other slot. Measured with
                 # every read denied and a real backup on slot 2:
@@ -4884,6 +4961,22 @@ class ClaudeAccountSwitcher:
         """One network fetch for one account. Never raises. ``rejected_fp``
         is the row's refused-credential stamp, if any."""
         num, email, _, org_uuid, is_active, creds, _alias = account_info
+
+        # Inside a session profile nothing may be written (see
+        # `_in_session_shell`): serve usage off the credential as read.
+        if self._in_session_shell():
+            creds_oauth = oauth.extract_oauth_data(creds) or {}
+            if creds_oauth.get("accessToken") and oauth.is_oauth_token_expired(
+                creds_oauth.get("expiresAt")
+            ):
+                return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+            return self._read_only_fetch(str(num), email, creds, rejected_fp)
+
+        # An own-login slot's credential is its profile's login, active or
+        # not; the consume gate refreshes it the way another Claude Code
+        # process would, under the profile's own locks, live session or not.
+        if self._own_login_dir(str(num), email):
+            return self._gated_fetch(str(num), email, creds)
 
         # The active/default account owns the live credential — route it
         # through the locked-refresh path (refreshes an expired token under
@@ -4960,8 +5053,13 @@ class ClaudeAccountSwitcher:
                 return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
             return self._read_only_fetch(str(num), email, creds, rejected_fp)
 
+        return self._gated_fetch(str(num), email, creds)
+
+    def _gated_fetch(self, num: str, email: str, creds: str) -> FetchRecord:
+        """A fetch whose refresh, when one is due, goes through the consume
+        gate."""
         outcome = oauth.try_fetch_usage_for_account(
-            str(num), email, creds,
+            num, email, creds,
             is_active=False,
             refresh_via=self.consume_backup_grant,
         )
@@ -5401,6 +5499,7 @@ class ClaudeAccountSwitcher:
             and self._account_is_switchable(str(n))
             and not self._disabled_from_data(data, str(n))
             and not self._in_use_by_session(data, str(n))
+            and not self._own_login_from_data(data, str(n))
         ]
         if not others:
             return None, "none"
@@ -6192,6 +6291,18 @@ class ClaudeAccountSwitcher:
                         "(live cswap run session)"
                     )
                 continue
+            if self._own_login_from_data(data, candidate):
+                if json_output:
+                    warnings.append(
+                        f"Skipped Account-{candidate} (own login in its "
+                        "session profile)"
+                    )
+                else:
+                    print(
+                        f"{accent('Skipping')} Account-{candidate} "
+                        "(own login in its session profile)"
+                    )
+                continue
             if strategy == "next-available":
                 headroom = oauth.account_headroom(usage.get(candidate), models)
                 if headroom is not None and headroom <= 0:
@@ -6743,6 +6854,28 @@ class ClaudeAccountSwitcher:
             f"Re-add with: cswap --add-account --slot {account_num}"
         )
 
+    def _in_session_shell(self) -> bool:
+        """Whether this process runs inside a session profile
+        (``CLAUDE_CONFIG_DIR`` under ``<backup_dir>/sessions/``).
+
+        Its "live store" is then that profile, not the default login, so it
+        must never write a slot's stored credential or the default store:
+        usage collection there is read-only (``_fetch_account_usage``), and
+        the consume gate refuses. A ``cswap list`` run inside an own-login
+        profile once resynced the profile's credential into the slot backup,
+        leaving two stores with one refresh token and the slot dead.
+        """
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if not cfg_dir:
+            return False
+        try:
+            Path(cfg_dir).resolve().relative_to(
+                (self.backup_dir / "sessions").resolve()
+            )
+        except ValueError:
+            return False
+        return True
+
     def _refuse_session_shell(self) -> None:
         """Refuse live-store mutation from inside a ``cswap run`` shell.
 
@@ -6758,14 +6891,7 @@ class ClaudeAccountSwitcher:
         `remove_account` deleting the session profile of the very shell it
         was running in. Nine call sites is the honest cost of that.
         """
-        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-        if not cfg_dir:
-            return
-        try:
-            Path(cfg_dir).resolve().relative_to(
-                (self.backup_dir / "sessions").resolve()
-            )
-        except ValueError:
+        if not self._in_session_shell():
             return
         raise SwitchError(
             "This shell is inside a cswap run session profile "
@@ -6813,6 +6939,15 @@ class ClaudeAccountSwitcher:
         pre_data = self._get_sequence_data() or {}
         pre_account = pre_data.get("accounts", {}).get(target_account, {})
         pre_email = pre_account.get("email", "")
+        if pre_email and self._own_login_dir(target_account, pre_email):
+            raise SwitchError(
+                f"Account-{target_account} ({pre_email}) has its own login in "
+                "its session profile, and that is the slot's only login: "
+                "making it the default login too would put its refresh token "
+                "in a second store, and whichever copy refreshes second is "
+                "logged out. Use it through `cswap run "
+                f"{target_account}`, or switch to another account."
+            )
         if pre_email:
             pre_org = pre_account.get("organizationUuid", "") or ""
             holder = self._live_session_holder(target_account, pre_email)
@@ -7108,11 +7243,30 @@ class ClaudeAccountSwitcher:
                 # identity oracle is strictly advisory — "unresolved" falls
                 # back to the exact pre-fix backup, so endpoint state never
                 # decides whether a switch completes.
-                kind, foreign_slot = self._classify_outgoing_credential(
-                    current_account, current_email, original_creds,
-                    provenance, data,
-                )
-                if kind in ("foreign", "alien", "known-foreign"):
+                if self._own_login_dir(current_account, current_email):
+                    # The slot's login is its profile's; the default
+                    # store's bytes are a second family (or, worse, a copy
+                    # of the profile's) and must never be written into it.
+                    kind, foreign_slot = "own-login", None
+                else:
+                    kind, foreign_slot = self._classify_outgoing_credential(
+                        current_account, current_email, original_creds,
+                        provenance, data,
+                    )
+                if kind == "own-login":
+                    self._stash_live_credential(
+                        original_creds, kind, current_account,
+                        provenance.get("resolved"),
+                    )
+                    self._write_account_config(
+                        current_account, current_email, original_config
+                    )
+                    self._logger.info(
+                        f"Account {current_account}'s login lives in its "
+                        "session profile; the default login's copy was "
+                        "stashed, not stored into the slot"
+                    )
+                elif kind in ("foreign", "alien", "known-foreign"):
                     # Positively not this slot's bytes: never into a slot;
                     # never silently destroyed. The safety copy (which raises
                     # on failure, aborting before the live store is

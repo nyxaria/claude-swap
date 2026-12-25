@@ -287,6 +287,7 @@ class _StoreHost(Protocol):
 
     platform: Platform
     credentials_dir: Path
+    backup_dir: Path
     _logger: logging.Logger
 
 
@@ -1159,6 +1160,19 @@ class CredentialStore:
             )
         self._write_backup_enc(account_num, email, credentials)
 
+    def _own_login_dir(self, account_num: str, email: str) -> Path | None:
+        """The slot's own-login session profile, or ``None``.
+
+        Such a slot's stored credential IS the profile's login: the two
+        chokepoints below route there, so usage collection, the consume
+        gate, strikes and swaps all follow without a check of their own,
+        and the slot's separate backup (from before the profile had its own
+        login) is never read or written again. See ``session.has_own_login``.
+        """
+        from claude_swap.session import own_login_dir
+
+        return own_login_dir(self._host.backup_dir, account_num, email)
+
     def _read_account_credentials(
         self, account_num: str, email: str, failed: list | None = None
     ) -> str:
@@ -1166,8 +1180,17 @@ class CredentialStore:
 
         macOS is ``.enc``-wins (a fallback file beats a possibly-stale Keychain
         copy); only an absent or corrupt ``.enc`` falls through to the Keychain.
-        Linux/WSL/Windows read the ``.enc`` only.
+        Linux/WSL/Windows read the ``.enc`` only. An own-login slot reads its
+        profile's login instead (``_own_login_dir``).
         """
+        profile = self._own_login_dir(account_num, email)
+        if profile is not None:
+            from claude_swap.session import read_profile_login
+
+            value, unreadable = read_profile_login(profile)
+            if unreadable and failed is not None:
+                failed.append(True)
+            return value
         enc_file = self._backup_enc_path(account_num, email)
         try:
             # `stat`, NOT `exists`. `Path.exists()` SWALLOWS OSError from 3.13
@@ -1319,7 +1342,18 @@ class CredentialStore:
         (one generation, best-effort): a refresh token exists in exactly one place,
         giving a misclassified overwrite a best-effort chance of recovery without
         a /login.
+
+        An own-login slot's write goes to its profile's store instead, under
+        the profile's Claude Code credential locks (``_own_login_dir``,
+        ``session.write_profile_login``); no ``.prev`` is kept, since Claude
+        Code rotates that store without one anyway.
         """
+        profile = self._own_login_dir(account_num, email)
+        if profile is not None:
+            from claude_swap.session import write_profile_login
+
+            write_profile_login(profile, credentials)
+            return
         self._retain_previous_backup(account_num, email, credentials)
         if self._use_keychain():
             try:

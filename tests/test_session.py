@@ -3011,6 +3011,11 @@ def _profile(manager) -> Path:
     return session_dir_for(manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL)
 
 
+def _separate_backup(manager) -> str:
+    """The slot's own stored backup, read past the own-login routing."""
+    return manager.switcher._store._kc_read_backup(ACCOUNT_NUM, ACCOUNT_EMAIL)
+
+
 class TestOwnLogin:
     """`cswap run N --own-login`: the profile gets a login of its own, a token
     family independent of the slot's backup, so it can run alongside the same
@@ -3029,10 +3034,8 @@ class TestOwnLogin:
         assert login["config_dir"] != profile
         assert not login["config_dir"].exists()
         assert login["cmd"][-2:] == ["--email", ACCOUNT_EMAIL]
-        # The slot's own credential is untouched.
-        assert manager.switcher.read_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL
-        ) == CREDS
+        # The slot's separate backup is untouched (and no longer read).
+        assert _separate_backup(manager) == CREDS
 
     def test_refuses_a_login_as_another_account(self, manager, fake_claude_login):
         fake_claude_login.who["email"] = "someone-else@example.com"
@@ -3077,9 +3080,7 @@ class TestOwnLogin:
 
         manager.own_login(ACCOUNT_NUM)
 
-        assert manager.switcher.read_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL
-        ) == ROTATED_CREDS
+        assert _separate_backup(manager) == ROTATED_CREDS
         assert read_session_credentials(profile) == OWN_CREDS
 
     def test_setup_session_never_reseeds_an_own_login_profile(
@@ -3108,7 +3109,7 @@ class TestOwnLogin:
 
         assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(_profile(manager))
 
-    def test_a_new_backup_leaves_an_own_login_profile_alone(
+    def test_a_slot_write_never_marks_an_own_login_profile_stale(
         self, manager, fake_claude_login
     ):
         manager.own_login(ACCOUNT_NUM)
@@ -3118,22 +3119,7 @@ class TestOwnLogin:
             ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
         )
 
-        assert read_session_credentials(profile) == OWN_CREDS
         assert not is_session_stale(profile)
-
-    def test_switch_allows_a_target_whose_live_session_has_its_own_login(
-        self, manager, fake_claude_login, monkeypatch
-    ):
-        manager.own_login(ACCOUNT_NUM)
-        make_live(_profile(manager))
-        switcher = manager.switcher
-        monkeypatch.setattr(switcher, "_get_current_account", lambda: None)
-        monkeypatch.setattr(switcher, "list_accounts", lambda **kw: None)
-
-        switcher._perform_switch(ACCOUNT_NUM)
-
-        assert switcher._get_sequence_data()["activeAccountNumber"] == 2
-        assert "2" in switcher.switchable_account_numbers()
 
     def test_an_own_login_profile_is_never_adopted_into_the_backup(
         self, manager, fake_claude_login
@@ -3149,6 +3135,308 @@ class TestOwnLogin:
         assert not switcher._adopt_session_credential(
             ACCOUNT_NUM, ACCOUNT_EMAIL, ORG_UUID
         )
+        assert _separate_backup(manager) == CREDS
+
+
+# -- an own-login slot has one login: the profile's -------------------------
+
+OWN_EXPIRED = json.dumps(
+    {
+        "claudeAiOauth": {
+            "accessToken": "own-expired-access",
+            "refreshToken": "own-refresh-1",
+            "expiresAt": 1,
+        }
+    }
+)
+OWN_ROTATED = json.dumps(
+    {
+        "claudeAiOauth": {
+            "accessToken": "own-access-2",
+            "refreshToken": "own-refresh-2",
+            "expiresAt": 9999999999999,
+        }
+    }
+)
+
+
+USAGE = {"five_hour": {"utilization": 10}, "seven_day": {"utilization": 20}}
+
+
+def _profile_item(profile: Path) -> tuple[str, str]:
+    return (keychain_service_name(profile), macos_keychain.keychain_account_name())
+
+
+def _rotate_profile(profile: Path, keychain, creds: str) -> None:
+    """Claude Code in the profile rotating its token: the keychain item."""
+    keychain.data[_profile_item(profile)] = creds
+
+
+class TestOwnLoginSlotHasOneLogin:
+    """An own-login slot's stored credential IS its profile's login. A second
+    store holding the same token family is the shape that killed accounts:
+    whichever copy refreshes second gets invalid_grant."""
+
+    def test_reads_of_the_slot_read_the_profiles_login(
+        self, manager, fake_claude_login, block_real_keychain
+    ):
+        manager.own_login(ACCOUNT_NUM)
+        profile = _profile(manager)
+        _rotate_profile(profile, block_real_keychain, OWN_ROTATED)
+        switcher = manager.switcher
+
         assert switcher.read_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL
-        ) == CREDS
+        ) == OWN_ROTATED
+        assert switcher._read_account_credentials_ex(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == (OWN_ROTATED, False)
+
+    def test_an_unreadable_profile_keychain_is_unreadable_not_the_seed(
+        self, manager, fake_claude_login, monkeypatch
+    ):
+        """The plaintext seed may be a consumed generation: falling back to it
+        would hand the consume gate a dead grant."""
+        manager.own_login(ACCOUNT_NUM)
+        profile = _profile(manager)
+        service = keychain_service_name(profile)
+        real_get = macos_keychain.get_password
+
+        def locked(svc, account):
+            if svc == service:
+                raise macos_keychain.KeychainError("locked")
+            return real_get(svc, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+        assert manager.switcher._read_account_credentials_ex(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ("", True)
+
+    def test_writes_of_the_slot_go_to_the_profiles_store(
+        self, manager, fake_claude_login, block_real_keychain
+    ):
+        manager.own_login(ACCOUNT_NUM)
+        profile = _profile(manager)
+
+        manager.switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, OWN_ROTATED
+        )
+
+        assert block_real_keychain.data[_profile_item(profile)] == OWN_ROTATED
+        assert (profile / ".credentials.json").read_text() == OWN_ROTATED
+        assert _separate_backup(manager) == CREDS
+        assert manager.switcher._store._read_previous_backup(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ""
+
+    def test_the_gate_refreshes_under_the_profiles_locks(
+        self, manager, fake_claude_login, block_real_keychain, monkeypatch
+    ):
+        from claude_swap.claude_locks import (
+            credentials_lock_dir,
+            oauth_refresh_lock_dir,
+        )
+
+        manager.own_login(ACCOUNT_NUM)
+        profile = _profile(manager)
+        _rotate_profile(profile, block_real_keychain, OWN_EXPIRED)
+        posted: list[tuple[str, bool]] = []
+
+        def fake_refresh(creds, timeout_s=10.0):
+            posted.append((
+                creds,
+                oauth_refresh_lock_dir(profile).is_dir()
+                and credentials_lock_dir(profile).is_dir(),
+            ))
+            return oauth.RefreshOutcome(OWN_ROTATED, None)
+
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", fake_refresh)
+
+        outcome = manager.switcher.consume_backup_grant(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, OWN_EXPIRED
+        )
+
+        assert outcome.error is None and outcome.credentials == OWN_ROTATED
+        assert posted == [(OWN_EXPIRED, True)]
+        assert read_session_credentials(profile) == OWN_ROTATED
+        assert _separate_backup(manager) == CREDS
+        assert not oauth_refresh_lock_dir(profile).exists()
+
+    def test_the_gate_takes_a_rotation_another_process_made(
+        self, manager, fake_claude_login, block_real_keychain, monkeypatch
+    ):
+        """Claude Code rotated the profile since the caller's read: use its
+        token, never POST the stale one."""
+        manager.own_login(ACCOUNT_NUM)
+        profile = _profile(manager)
+        _rotate_profile(profile, block_real_keychain, OWN_ROTATED)
+        posted: list[str] = []
+        monkeypatch.setattr(
+            oauth, "try_refresh_oauth_credentials",
+            lambda creds, timeout_s=10.0: posted.append(creds),
+        )
+
+        outcome = manager.switcher.consume_backup_grant(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, OWN_EXPIRED
+        )
+
+        assert posted == []
+        assert outcome.error is None and outcome.credentials == OWN_ROTATED
+
+    def test_switching_the_default_login_to_it_is_refused(
+        self, manager, fake_claude_login, monkeypatch
+    ):
+        from claude_swap.exceptions import SwitchError
+
+        manager.own_login(ACCOUNT_NUM)
+        switcher = manager.switcher
+        monkeypatch.setattr(switcher, "_get_current_account", lambda: None)
+
+        with pytest.raises(SwitchError, match="own login"):
+            switcher._perform_switch(ACCOUNT_NUM)
+
+        assert switcher._get_sequence_data()["activeAccountNumber"] == 1
+        assert ACCOUNT_NUM not in switcher.switchable_account_numbers()
+
+    def test_switching_away_never_stores_the_default_login_into_it(
+        self, manager, fake_claude_login, monkeypatch
+    ):
+        """The default login was this account before the profile had its own:
+        switching away must not write that second family into the profile."""
+        manager.own_login(ACCOUNT_NUM)
+        switcher = manager.switcher
+        switcher._write_account_credentials("1", "account1@example.com", CREDS)
+        switcher._write_account_config("1", "account1@example.com", json.dumps(
+            {"oauthAccount": {"emailAddress": "account1@example.com",
+                              "accountUuid": "uuid-1",
+                              "organizationUuid": "org-uuid-1"}}
+        ))
+        switcher._write_credentials(ROTATED_CREDS)
+        get_global_config_path().write_text(CONFIG)
+        monkeypatch.setattr(switcher, "list_accounts", lambda **kw: None)
+
+        switcher._perform_switch(
+            "1", provenance={"live": None, "resolved": None}
+        )
+
+        assert read_session_credentials(_profile(manager)) == OWN_CREDS
+        assert any(
+            e.get("reason") == "own-login"
+            for e in switcher.list_unclaimed_credentials().values()
+        )
+
+    def test_exporting_it_is_refused(self, manager, fake_claude_login):
+        """An export is another store, on another machine."""
+        from claude_swap.exceptions import TransferError
+        from claude_swap.transfer import export_accounts
+
+        manager.own_login(ACCOUNT_NUM)
+
+        with pytest.raises(TransferError, match="own login"):
+            export_accounts(manager.switcher, "-", account=ACCOUNT_NUM)
+
+    def test_adding_the_default_login_into_it_is_refused(
+        self, manager, fake_claude_login
+    ):
+        from claude_swap.exceptions import ValidationError
+
+        manager.own_login(ACCOUNT_NUM)
+        switcher = manager.switcher
+        # A personal account, so the token refreshes slot 2 in place.
+        data = switcher._get_sequence_data()
+        data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+        switcher._write_json(switcher.sequence_file, data)
+
+        with pytest.raises(ValidationError, match="own login"):
+            switcher.add_account_from_token(
+                "sk-ant-oat01-token", email=ACCOUNT_EMAIL, assume_yes=True
+            )
+
+        assert read_session_credentials(_profile(manager)) == OWN_CREDS
+
+    def test_as_the_active_slot_it_never_reads_the_default_store(
+        self, manager, fake_claude_login, monkeypatch
+    ):
+        manager.own_login(ACCOUNT_NUM)
+        switcher = manager.switcher
+        monkeypatch.setattr(
+            switcher, "_get_current_account", lambda: (ACCOUNT_EMAIL, ORG_UUID)
+        )
+        monkeypatch.setattr(
+            switcher, "_read_active_credentials",
+            lambda: pytest.fail("read the default store for an own-login slot"),
+        )
+
+        infos = {str(i[0]): i for i in switcher._build_accounts_info()}
+
+        assert infos[ACCOUNT_NUM][4] is True  # still shown as active
+        assert infos[ACCOUNT_NUM][5] == OWN_CREDS
+
+
+class TestNoSlotWritesFromASessionShell:
+    """A cswap process running inside a session profile (CLAUDE_CONFIG_DIR
+    under <backup>/sessions/) sees the profile as its "live" store. The
+    incident: `cswap list` there resynced the profile's credential into the
+    slot backup, two stores then held one refresh token, and the slot died."""
+
+    @staticmethod
+    def _enter(manager, keychain, monkeypatch) -> Path:
+        profile = _profile(manager)
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / ".claude.json").write_text(CONFIG)
+        # Claude Code in the profile rotated past the slot backup.
+        _rotate_profile(profile, keychain, OWN_ROTATED)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+        monkeypatch.setattr(
+            manager.switcher, "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        monkeypatch.setattr(oauth, "request_usage_data", lambda token: USAGE)
+        monkeypatch.setattr(
+            oauth, "fetch_oauth_profile",
+            lambda token: {"email": ACCOUNT_EMAIL, "uuid": "uuid-2",
+                           "organizationUuid": ORG_UUID},
+        )
+        monkeypatch.setattr(
+            oauth, "try_refresh_oauth_credentials",
+            lambda creds, timeout_s=10.0: pytest.fail("POSTed from a session shell"),
+        )
+        return profile
+
+    @pytest.fixture
+    def in_profile_shell(self, manager, block_real_keychain, monkeypatch):
+        return self._enter(manager, block_real_keychain, monkeypatch)
+
+    def _collect(self, switcher):
+        switcher._collect_usage_entries(switcher._build_accounts_info())
+
+    def test_collection_in_an_own_login_profile_writes_nothing(
+        self, manager, fake_claude_login, block_real_keychain, monkeypatch
+    ):
+        manager.own_login(ACCOUNT_NUM)
+        self._enter(manager, block_real_keychain, monkeypatch)
+        before = dict(block_real_keychain.data)
+
+        self._collect(manager.switcher)
+
+        assert block_real_keychain.data == before
+        assert _separate_backup(manager) == CREDS
+
+    def test_collection_in_a_seeded_profile_never_resyncs_the_backup(
+        self, manager, in_profile_shell
+    ):
+        self._collect(manager.switcher)
+
+        assert _separate_backup(manager) == CREDS
+
+    def test_the_gate_refuses_to_consume_from_a_session_shell(
+        self, manager, in_profile_shell
+    ):
+        outcome = manager.switcher.consume_backup_grant(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, CREDS
+        )
+
+        assert outcome.credentials is None
+        assert outcome.error == "session-shell"
+        assert _separate_backup(manager) == CREDS

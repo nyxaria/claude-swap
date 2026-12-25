@@ -73,6 +73,8 @@ _logger = logging.getLogger("claude-swap")
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
+    "session-shell": "cswap is running inside a session profile — refresh "
+                     "from a normal shell",
     "invalid_client": "cswap's OAuth client was rejected — systemic, not this "
                       "account",
     "stash-unreadable": "a stashed successor is unreadable — unlock the "

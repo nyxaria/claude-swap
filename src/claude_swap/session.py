@@ -13,7 +13,9 @@ including on macOS: the plaintext fallback is Claude's only credential
 mechanism on Linux (a stable contract), and Claude migrates it into its
 hashed keychain entry on first write. Writing that keychain entry ourselves
 would couple us to Claude's internal storage format and naming, where a
-mismatch is a hard "logged out" failure instead of a harmless stale entry.
+mismatch is a hard "logged out" failure instead of a harmless stale entry. The
+one exception is an own-login profile's refreshed token
+(``write_profile_login``): that profile is the slot's only store.
 
 Sharing: by default the user's ``settings.json``, ``keybindings.json``,
 ``CLAUDE.md``, ``skills/``, ``commands/``, and ``agents/`` follow them into
@@ -43,8 +45,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
@@ -118,12 +122,118 @@ OWN_LOGIN_MARKER = ".cswap-own-login"
 def has_own_login(session_dir: Path) -> bool:
     """Whether the profile holds a login of its own (``cswap run N --own-login``).
 
-    Its token family is independent of the slot's backup, so the two never
-    share a refresh token: cswap never seeds it from the backup, adopts it
-    into the backup or invalidates it when the backup moves, and the default
-    login may be the same account while it runs.
+    Such a slot has exactly ONE login, the profile's: every read and write
+    of the slot's stored credential goes to the profile's store
+    (``CredentialStore`` routes them, see ``own_login_dir``), and the slot's
+    separate backup is neither read nor written. Two stores holding one
+    token family is how accounts died: a ``cswap list`` run inside the
+    profile resynced its credential into the backup, Claude Code rotated
+    the profile's copy, and cswap's next refresh of its stale copy got
+    invalid_grant. For the same reason the slot never becomes the default
+    login (``_perform_switch`` refuses it).
     """
     return (session_dir / OWN_LOGIN_MARKER).exists()
+
+
+def own_login_dir(backup_dir: Path, account_num: str, email: str) -> Path | None:
+    """The slot's session profile when it has its own login, else ``None``."""
+    session_dir = session_dir_for(backup_dir, account_num, email)
+    return session_dir if has_own_login(session_dir) else None
+
+
+def read_profile_login(session_dir: Path) -> tuple[str, bool]:
+    """An own-login profile's current credential, as ``(value, unreadable)``.
+
+    Claude Code's own lookup order: the hashed keychain item (macOS), then
+    ``.credentials.json``. Unlike ``read_session_credentials`` an unreadable
+    keychain is NOT papered over with the plaintext file: once Claude Code
+    has written the keychain item the file is a superseded generation, and
+    this read feeds the consume gate, which must never POST a refresh token
+    that is not the profile's current one. ``("", True)`` then, which every
+    caller already treats as "defer". A missing profile reads as absent.
+    """
+    if not session_dir.is_dir():
+        return "", False
+    if Platform.detect() == Platform.MACOS:
+        for service in _keychain_services(str(session_dir)):
+            try:
+                creds = macos_keychain.get_password(
+                    service, _keychain_account_name()
+                )
+            except macos_keychain.KEYCHAIN_ERRORS:
+                return "", True
+            if creds:
+                return creds, False
+    try:
+        return (session_dir / ".credentials.json").read_text(encoding="utf-8"), False
+    except FileNotFoundError:
+        return "", False
+    except (OSError, ValueError):
+        return "", True
+
+
+def write_profile_login(session_dir: Path, credentials: str) -> None:
+    """Store a refreshed generation of an own-login profile's credential
+    where Claude Code reads it, under the profile's credential locks.
+
+    The keychain item(s) Claude Code may read (macOS: each of
+    ``_keychain_services`` that holds one, else the profile's own name),
+    and ``.credentials.json`` when it exists (the only store elsewhere).
+    cswap otherwise leaves the hashed item to Claude Code (module
+    docstring); an own-login slot's refresh is the exception, because a
+    successor that Claude Code cannot read would leave it the consumed
+    predecessor. Raises on a failed write, like the backup write it stands
+    in for.
+    """
+    with profile_credentials_lock(session_dir):
+        if Platform.detect() == Platform.MACOS:
+            account = _keychain_account_name()
+            services = [
+                s for s in _keychain_services(str(session_dir))
+                if macos_keychain.get_password(s, account) is not None
+            ] or [keychain_service_name(session_dir)]
+            for service in services:
+                macos_keychain.set_password(service, account, credentials)
+        creds_path = session_dir / ".credentials.json"
+        if creds_path.exists() or Platform.detect() != Platform.MACOS:
+            fd, tmp = tempfile.mkstemp(dir=session_dir, prefix=".credentials.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(credentials)
+                os.chmod(tmp, 0o600)
+                replace_with_retry(tmp, creds_path)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+
+
+_held_profile_locks = threading.local()
+
+
+@contextmanager
+def profile_credentials_lock(session_dir: Path, *, timeout: float | None = None):
+    """Claude Code's credential locks for a session profile, reentrant per
+    thread.
+
+    The consume gate holds them across its re-read, POST and persist, as
+    Claude Code does across its own refresh; the persist then reaches
+    ``write_profile_login``, which takes them for any other writer. The
+    locks are directories (``mkdir`` is the mutex), so a nested acquisition
+    in one thread would wait on itself until it timed out.
+    """
+    held = getattr(_held_profile_locks, "dirs", None)
+    if held is None:
+        held = _held_profile_locks.dirs = set()
+    key = str(session_dir)
+    if key in held:
+        yield
+        return
+    with claude_credentials_lock(timeout=timeout, config_home=session_dir):
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
 
 
 def stale_marker_for(session_dir: Path) -> Path:
@@ -980,7 +1090,7 @@ class SessionManager:
                 )
             with FileLock(
                 self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT
-            ), claude_credentials_lock(config_home=session_dir):
+            ), profile_credentials_lock(session_dir):
                 # A session that refreshed holds the slot's newest token
                 # generation, the backup a consumed one: save it before the
                 # profile's copy is replaced, or the slot is left dead.
